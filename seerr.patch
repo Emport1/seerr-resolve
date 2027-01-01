@@ -489,10 +489,10 @@ index d97a69c..e4dbe81 100644
  router.use(
 diff --git a/server/routes/resolve.ts b/server/routes/resolve.ts
 new file mode 100644
-index 0000000..bc2df36
+index 0000000..48547be
 --- /dev/null
 +++ b/server/routes/resolve.ts
-@@ -0,0 +1,330 @@
+@@ -0,0 +1,335 @@
 +import SonarrAPI from '@server/api/servarr/sonarr';
 +import TheMovieDb from '@server/api/themoviedb';
 +import {
@@ -744,17 +744,22 @@ index 0000000..bc2df36
 +    if (request.status === Status.PENDING) return 'Awaiting approval';
 +    if (request.status === Status.FAILED) return 'Request failed — check Seerr';
 +    const tvdbId = media?.tvdbId;
-+    if (tvdbId && (!row.tvdbId || row.tvdbId === tvdbId)) {
++    const serviceId = row.is4k
++      ? media?.externalServiceId4k
++      : media?.externalServiceId;
++    if (serviceId && tvdbId && (!row.tvdbId || row.tvdbId === tvdbId)) {
 +      const series = await sonarr(
 +        row.is4k,
 +        request.serverId
 +      ).getLibrarySeriesByTvdbId(tvdbId);
 +      if (
-+        series.some((s) =>
-+          monitored(
-+            { id: row.mediaId, tvdbId, year: row.year, seasons: row.seasons },
-+            s
-+          )
++        series.some(
++          (s) =>
++            s.id === serviceId &&
++            monitored(
++              { id: row.mediaId, tvdbId, year: row.year, seasons: row.seasons },
++              s
++            )
 +        )
 +      )
 +        return 'Monitored in Sonarr';
@@ -820,7 +825,7 @@ index 0000000..bc2df36
 +      setTimeout(tick, 60000).unref();
 +    }
 +  }
-+  void tick();
++  return tick();
 +}
 +export default router;
 diff --git a/src/components/MovieDetails/index.tsx b/src/components/MovieDetails/index.tsx
