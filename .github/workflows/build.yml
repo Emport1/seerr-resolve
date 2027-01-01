@@ -1,0 +1,36 @@
+name: Build isolated Seerr overlay
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22.23.5
+      - run: python3 tools/prepare.py upstream
+      - working-directory: upstream
+        env:
+          COMMIT_TAG: 18a90b4ed962cc56abc9087e305da5c18a3c7275
+          NEXT_TELEMETRY_DISABLED: '1'
+        run: |
+          npm install -g pnpm@10.24.0
+          pnpm install --ignore-scripts --frozen-lockfile
+          pnpm build
+          test -s .next/BUILD_ID
+          test -s dist/index.js
+          tar --exclude=.next/cache -czf ../overlay.tar.gz .next dist
+          cd ..
+          sha256sum overlay.tar.gz seerr.patch > checksums.txt
+      - uses: actions/upload-artifact@v6
+        with:
+          name: seerr-overlay
+          path: |
+            overlay.tar.gz
+            checksums.txt
+          retention-days: 3
