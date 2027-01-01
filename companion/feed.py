@@ -156,6 +156,8 @@ class Adapter:
         indexer = self.api('prowlarr', f'indexer/{number}')
         require(indexer['id'] == number and indexer['enable'] is True
                 and indexer['protocol'] == 'torrent' and indexer.get('enableAutomaticSearch', True) is True)
+        switches = [field for field in indexer.get('fields', []) if field['name'].casefold() == 'freeleech']
+        require(len(switches) == 1 and switches[0]['name'] == 'freeleech' and switches[0].get('value') is True)
         profile = self.api('prowlarr', f"appprofile/{positive(indexer['appProfileId'])}")
         require(profile['id'] == indexer['appProfileId'] and profile['enableAutomaticSearch'] is True)
         return feed
@@ -169,7 +171,7 @@ class Adapter:
                 re.fullmatch(r'[a-zA-Z0-9_=-]{12,8192}', params['link']))
         return {'link': params['link'], 'apikey': self.api.key('prowlarr')}
 
-    def results(self, number, query, expected):
+    def results(self, number, query, expected, blocked=None):
         feed = self.live(number)
         raw = self.api.raw('prowlarr', f'/{number}/api', dict(query, apikey=self.api.key('prowlarr')))
         require(b'<!DOCTYPE' not in raw.upper() and b'\x00' not in raw)
@@ -177,7 +179,8 @@ class Adapter:
         require(channel is not None and channel.find('error') is None)
         items = channel.findall('item')
         require(len(items) <= 100)
-        blocked = set()
+        if blocked is None:
+            blocked = set()
         for item in items:
             factors = [node.get('value', '') for node in item.findall(ATTR)
                        if node.get('name', '').lower() == 'downloadvolumefactor']
@@ -234,38 +237,45 @@ class Adapter:
         channel = xml.SubElement(root, 'channel')
         xml.SubElement(channel, 'title').text = 'Filtered automatic feed'
         self.db.execute('DELETE FROM tickets WHERE expires<=?', (now,))
-        seen = set()
+        seen, blocked = set(), set()
+        pending = []
+        limit = int(params.get('limit', 100))
         for query, media, expected in variants(self.db, self.api, params, now):
-            for digest, target, item, attrs, codes, size in self.results(number, query, expected):
+            for digest, _, item, attrs, codes, size in self.results(number, query, expected, blocked):
                 keys = {digest, ('guid', item.findtext('guid')), (item.findtext('title').casefold(), size),
                         *[value.lower() for value in attrs.get('infohash', []) if value]}
                 if keys & seen:
                     continue
                 seen.update(keys)
-                token = secrets.token_urlsafe(32)
-                data = json.dumps([number, query, expected, digest, media])
-                self.db.execute('INSERT INTO tickets VALUES(?,?,?)', (token, now + 900, data))
-                link = self.base + '/download/' + token
-                result = xml.SubElement(channel, 'item')
-                for tag in ('title', 'pubDate'):
-                    if item.findtext(tag):
-                        xml.SubElement(result, tag).text = item.findtext(tag)
-                xml.SubElement(result, 'guid', isPermaLink='false').text = digest
-                xml.SubElement(result, 'link').text = link
-                xml.SubElement(result, 'size').text = size
-                xml.SubElement(result, 'enclosure', url=link, length=size, type='application/x-bittorrent')
-                for code in sorted(codes):
-                    if code.isdigit():
-                        xml.SubElement(result, 'category').text = code
-                        xml.SubElement(result, ATTR, name='category', value=code)
-                for name in (*IDS, 'seeders', 'peers', 'grabs', 'downloadvolumefactor', 'uploadvolumefactor'):
-                    for value in attrs.get(name, []):
-                        if re.fullmatch('[a-zA-Z0-9.]{1,64}', value):
-                            xml.SubElement(result, ATTR, name=name, value=value)
-                if len(channel) - 1 >= int(params.get('limit', 100)):
+                pending.append((query, media, expected, digest, item, attrs, codes, size))
+                if len(pending) >= limit:
                     break
-            if seen:
+            if len(pending) >= limit:
                 break
+        # A later variant may disqualify an earlier GUID. Issue tickets only after merging.
+        for query, media, expected, digest, item, attrs, codes, size in pending:
+            if item.findtext('guid') in blocked:
+                continue
+            token = secrets.token_urlsafe(32)
+            data = json.dumps([number, query, expected, digest, media])
+            self.db.execute('INSERT INTO tickets VALUES(?,?,?)', (token, now + 900, data))
+            link = self.base + '/download/' + token
+            result = xml.SubElement(channel, 'item')
+            for tag in ('title', 'pubDate'):
+                if item.findtext(tag):
+                    xml.SubElement(result, tag).text = item.findtext(tag)
+            xml.SubElement(result, 'guid', isPermaLink='false').text = digest
+            xml.SubElement(result, 'link').text = link
+            xml.SubElement(result, 'size').text = size
+            xml.SubElement(result, 'enclosure', url=link, length=size, type='application/x-bittorrent')
+            for code in sorted(codes):
+                if code.isdigit():
+                    xml.SubElement(result, 'category').text = code
+                    xml.SubElement(result, ATTR, name='category', value=code)
+            for name in (*IDS, 'seeders', 'peers', 'grabs', 'downloadvolumefactor', 'uploadvolumefactor'):
+                for value in attrs.get(name, []):
+                    if re.fullmatch('[a-zA-Z0-9.]{1,64}', value):
+                        xml.SubElement(result, ATTR, name=name, value=value)
         return xml.tostring(root, encoding='utf-8')
 
     def download(self, token):

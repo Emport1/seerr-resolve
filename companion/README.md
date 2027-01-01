@@ -10,6 +10,10 @@ or automatic changes to indexer settings. Separate 4K requests are skipped.
 From this directory, copy `config.example.json` to `config.json`. Replace
 all example origins and numeric IDs; origins must be HTTP(S) scheme, host
 and optional port only. Use trusted services, loopback or protected TLS.
+Set each Arr `serviceId` to its numeric Seerr settings ID (zero is valid).
+The worker needs Seerr settings read access. The configured Arr origin must
+match Seerr's scheme, hostname and explicit port exactly; URL prefixes,
+4K routes and services with `preventSearch` enabled are unsupported.
 Set the environment variables named by `key_env` using a private service
 environment. `COMPANION_KEY` is an independent, long random alphanumeric
 key shared only with Arr. Do not put credentials in the config or logs.
@@ -47,8 +51,14 @@ Only TMDB keys and fixed human messages are published, for example:
   recalled by this companion.
 * Validate Seerr detail IDs and cross-check Arr identity (TVDB for series,
   TMDB for movies), monitoring, runtime, files, queue and active searches.
-  TV uses only monitored missing episodes in explicitly approved monitored
-  seasons, not specials. A queue entry for the series blocks the whole series.
+  Every grouped request must match the saved media service and external Arr
+  item ID. Explicit server/profile/root selections take precedence over the
+  unique normal default server and its settings. Require the exact quality
+  profile and direct child path of the resolved POSIX root. Distinct anime
+  defaults without explicit matching overrides block ambiguous routes.
+  Reinspect before live dispatch. Radarr must report `isAvailable: true`.
+  TV uses only monitored missing episodes with a known elapsed UTC `airDateUtc`
+  in explicitly approved monitored seasons, not specials. A queue entry for the series blocks the whole series.
   Unknown queue identity blocks searches. Only `EpisodeSearch` (up to 100
   episode IDs, rotating batches on successive attempts) or `MoviesSearch` (one ID) is submitted. Arr decides what to
   accept, including release matching and availability.
@@ -79,10 +89,12 @@ configured port. Arr and the listener must share a loopback namespace.
 The listener needs read access to Seerr to revalidate alias requests.
 
 The listener accepts keyed caps, search, movie and tvsearch requests and
-checks Prowlarr indexer and application profile flags live. Queries go only
-to `/{id}/api`. An empty eligible first page with a verified unique active
-media ID (and exact missing season/episode pair for TV) permits at most three textual aliases,
-stopping on a hit. Generic and unrecognized searches never expand. The
+checks Prowlarr indexer and application profile flags live. Require a single
+`freeleech` field with boolean value true in Prowlarr, including at retrieval;
+other field names are unsupported. Queries go only to `/{id}/api`.
+A first page with a verified unique active media ID (and exact missing
+season/episode pair for TV) permits at most three textual aliases, even
+when the English query returns hits. Stop at the requested limit. Generic and unrecognized searches never expand. The
 adapter keeps release titles, size and categories, deduplicates results and
 requires one explicit zero download volume factor. It issues 15-minute local
 bearer tickets instead of forwarding external links. Retrieval repeats the

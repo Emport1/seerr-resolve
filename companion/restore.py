@@ -116,7 +116,7 @@ def search(db, api, key, rows, meta, service, item, command, attempts):
     deadline = time.monotonic() + timeout
     try:
         api(service, path, method='PUT', body=dict(live, qualityProfileId=saved['temporary']))
-        _, current, scoped, _ = inspect(api, key, rows, meta)
+        _, current, scoped, _ = inspect(api, key, rows, meta, swap=saved)
         require(scoped == command and current == dict(live, qualityProfileId=saved['temporary']))
         confirm(api, rows)
         require(time.monotonic() < deadline)

@@ -2,8 +2,8 @@
   "state": "state",
   "languages": ["fr", "es", "ja"],
   "seerr": {"url": "http://127.0.0.1:5055", "key_env": "SEERR_KEY"},
-  "sonarr": {"url": "http://127.0.0.1:8989", "key_env": "SONARR_KEY"},
-  "radarr": {"url": "http://127.0.0.1:7878", "key_env": "RADARR_KEY"},
+  "sonarr": {"serviceId": 0, "url": "http://127.0.0.1:8989", "key_env": "SONARR_KEY"},
+  "radarr": {"serviceId": 0, "url": "http://127.0.0.1:7878", "key_env": "RADARR_KEY"},
   "prowlarr": {"url": "http://127.0.0.1:9696", "key_env": "PROWLARR_KEY"},
   "adapter": {
     "url": "http://127.0.0.1:8787",

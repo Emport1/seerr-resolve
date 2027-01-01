@@ -25,19 +25,25 @@ class Contracts(unittest.TestCase):
 class Synthetic:
     def __init__(self):
         self.config = json.loads(Path(__file__).with_name('config.example.json').read_text())
-        self.rows = [{'id': 3, 'type': 'tv', 'status': 2, 'media': {'tmdbId': 123, 'tvdbId': 77},
+        self.rows = [{'id': 3, 'type': 'tv', 'status': 2, 'is4k': False,
+                      'serverId': None, 'profileId': None, 'rootFolder': None,
+                      'media': {'tmdbId': 123, 'tvdbId': 77, 'serviceId': 0, 'externalServiceId': 8},
                       'seasons': [{'seasonNumber': 1, 'status': 2}]}]
-        self.series = {'id': 8, 'tvdbId': 77, 'runtime': 42, 'monitored': True,
+        self.settings = dict(id=0, hostname='127.0.0.1', port=8989, useSsl=False, is4k=False,
+                             isDefault=True, activeDirectory='/tv', activeProfileId=4, preventSearch=False)
+        self.fresh = {}
+        self.series = {'id': 8, 'qualityProfileId': 4, 'path': '/tv/Space', 'tvdbId': 77, 'runtime': 42, 'monitored': True,
                        'seasons': [{'seasonNumber': 1, 'monitored': True}]}
-        self.episodes = [dict(id=index, episodeNumber=index, seriesId=8, runtime=42, hasFile=index == 2,
+        self.episodes: list[dict] = [dict(id=index, episodeNumber=index, airDateUtc='1969-12-01T00:00:00Z', seriesId=8, runtime=42, hasFile=index == 2,
                               seasonNumber=2 if index == 3 else 1, monitored=index != 4)
                          for index in range(1, 5)]
-        self.movie = dict(id=7, tmdbId=123, monitored=True, runtime=95, qualityProfileId=4, hasFile=False)
+        self.movie: dict = dict(id=7, tmdbId=123, path="/movies/Space", monitored=True, runtime=95, isAvailable=True, qualityProfileId=4, hasFile=False)
         self.posts = []
         self.profiles = []
         self.queries = []
         self.queue = []
         self.factor = '0'
+        self.fields = [{'name': 'freeleech', 'value': True}]
         self.enabled = True
         self.cancel = False
         self.metadata = 0
@@ -53,7 +59,11 @@ class Synthetic:
             start = params['skip']
             return {'results': self.rows[start:start+50], 'pageInfo': {'results': len(self.rows)}}
         if path.startswith('request/'):
-            return dict(self.rows[0], status=3 if self.cancel else 2)
+            return dict(self.rows[0], status=3 if self.cancel else 2, **self.fresh)
+        if path == 'settings/sonarr':
+            return [self.settings]
+        if path == 'settings/radarr':
+            return [dict(self.settings, port=7878, activeDirectory='/movies')]
         if path in ('tv/123', 'movie/123'):
             self.metadata += 1
             return {'id': 123, 'originalName': '宇宙', 'originalTitle': '宇宙', 'name': 'Space',
@@ -71,7 +81,7 @@ class Synthetic:
                                'allowed': path.endswith('/9')}]}
         return {'series': [self.series], 'movie': [self.movie.copy()], 'episode': self.episodes,
                 'queue': {'totalRecords': len(self.queue), 'records': self.queue}, 'command': [],
-                'indexer/17': {'id': 17, 'enable': self.enabled, 'protocol': 'torrent', 'appProfileId': 2},
+                'indexer/17': {'id': 17, 'fields': self.fields, 'enable': self.enabled, 'protocol': 'torrent', 'appProfileId': 2},
                 'appprofile/2': {'id': 2, 'enableAutomaticSearch': True},
                 'indexer': self.indexers,
                 'release': [{'quality': {'quality': {'id': 13}}, 'movieId': 7, 'tmdbId': 123,
@@ -101,6 +111,72 @@ class Offline(unittest.TestCase):
         self.api = Synthetic()
         self.adapter = Adapter(self.db, self.api)
         self.query = '/17/api?apikey=synthetic&t=tvsearch&tvdbid=77&season=1&ep=1'
+
+    def test_exact_route(self):
+        row = self.api.rows[0]
+        for target, key, value in [(row, 'serverId', 1), (row, 'profileId', 9), (row, 'rootFolder', '/other'),
+                                   (row['media'], 'serviceId', False), (row['media'], 'externalServiceId', 9),
+                                   (self.api.settings, 'port', 7777), (self.api.settings, 'isDefault', False),
+                                   (self.api.settings, 'preventSearch', True), (self.api.series, 'qualityProfileId', 8),
+                                   (self.api.series, 'path', '/tv2/Space'), (self.api.series, 'path', '/tv/../Space'),
+                                   (self.api.fresh, 'serverId', 9), (self.api.fresh, 'profileId', 5),
+                                   (self.api.fresh, 'media', dict(row['media'], externalServiceId=9))]:
+            with self.subTest(key=key, value=value), patch.dict(target, {key: value}):
+                self.db.execute('DELETE FROM jobs')
+                cycle(self.db, self.api, True, 1)
+                self.assertFalse(self.api.posts)
+        row.update(serverId=0, profileId=6, rootFolder='/family')
+        self.api.series.update(qualityProfileId=6, path='/family/Space')
+        cycle(self.db, self.api, True, 90000)
+        self.assertEqual(len(self.api.posts), 1)
+
+    def test_air_dates(self):
+        self.api.episodes += [dict(self.api.episodes[0], id=i, episodeNumber=i, airDateUtc=date)
+                              for i, date in enumerate([None, '', 'invalid', '2099-01-01T00:00:00Z',
+                                                        '1969-01-01', '1969-01-01T00:00:00'], 5)]
+        cycle(self.db, self.api, True, 1)
+        self.assertEqual(self.api.posts, [{'name': 'EpisodeSearch', 'episodeIds': [1]}])
+
+    def test_movie_availability(self):
+        self.api.rows[0].update(type='movie', seasons=[], media=dict(tmdbId=123, serviceId=0, externalServiceId=7))
+        for i, value in enumerate([False, None, 'true', 1]):
+            self.api.movie.update(isAvailable=value)
+            cycle(self.db, self.api, True, i * 90000)
+        self.assertFalse(self.api.posts)
+
+    def test_live_freeleech_switch(self):
+        data, _ = self.adapter.route(self.query + '&q=Space')
+        path = urlsplit(xml.fromstring(data).findtext('channel/item/link')).path
+        field = {'name': 'freeleech', 'value': True}
+        for fields in [[], [field, field], [dict(field, value=False)], [dict(field, value='true')],
+                       [dict(field, name='not_freeleech')]]:
+            self.api.fields = fields
+            with self.assertRaises(ValueError):
+                self.adapter.route(path)
+            with self.assertRaises(ValueError):
+                self.adapter.live(17)
+        self.assertEqual(len(self.api.queries), 1)
+
+    def test_cross_alias_conflicting_promotion(self):
+        cycle(self.db, self.api)
+        original = self.api.raw
+        def response(service, path, params):
+            data = original(service, path, params)
+            return data.replace(b'value="0"', b'value="1"') if params.get('q') == '宇宙' else data
+        self.api.raw = response
+        self.assertNotIn(b'<item>', self.adapter.route(self.query + '&q=Space')[0])
+        self.assertIsNone(self.db.execute('SELECT * FROM tickets').fetchone())
+
+    def test_air_date_changes_during_approval_recheck(self):
+        original = self.api.__call__
+        def dispatch(_, service, path, **kwargs):
+            if path == 'request/3':
+                self.api.episodes[0]['airDateUtc'] = '2099-01-01T00:00:00Z'
+            return original(service, path, **kwargs)
+        with patch.object(Synthetic, '__call__', dispatch):
+            cycle(self.db, self.api, True, 1)
+        self.assertFalse(self.api.posts)
+        self.assertIsNone(self.db.execute('SELECT * FROM verified').fetchone())
 
     def test_pagination(self):
         self.api.rows = [dict(self.api.rows[0], id=index, status=2 if index > 50 else 1)
@@ -173,7 +249,7 @@ class Offline(unittest.TestCase):
     def test_fallback(self):
         options = self.api.config['fallback']
         options.update(enabled=True, movies=[123])
-        self.api.rows[0].update(type='movie', seasons=[])
+        self.api.rows[0].update(type='movie', seasons=[], media=dict(tmdbId=123, serviceId=0, externalServiceId=7))
         for now in (1, 86401):
             cycle(self.db, self.api, True, now)
         self.assertEqual(len(self.api.posts), 2)
@@ -185,7 +261,7 @@ class Offline(unittest.TestCase):
 
     def test_fallback_timeout_before_dispatch(self):
         self.api.config['fallback'].update(enabled=True, movies=[123])
-        self.api.rows[0].update(type='movie', seasons=[])
+        self.api.rows[0].update(type='movie', seasons=[], media=dict(tmdbId=123, serviceId=0, externalServiceId=7))
         cycle(self.db, self.api, True, 1)
         with patch('restore.time.monotonic', side_effect=[0, 35]):
             cycle(self.db, self.api, True, 86401)
@@ -209,11 +285,23 @@ class Offline(unittest.TestCase):
             self.adapter.route(self.query)
         self.assertFalse(self.api.queries)
 
-    def test_no_expansion_on_primary_hit_or_unrequested_season(self):
+    def test_bounded_expansion_on_english_hit_not_unrequested_season(self):
         cycle(self.db, self.api)
-        self.adapter.route(self.query + '&q=Space')
+        original = self.api.raw
+        def response(service, path, params):
+            data = original(service, path, params)
+            if params.get('q') == 'Kosmos':
+                return data.replace(b'Space.', b'Kosmos.').replace(b'>42<', b'>43<')
+            return data
+        self.api.raw = response
+        data, _ = self.adapter.route(self.query + '&q=Space')
+        self.assertEqual([x.text for x in xml.fromstring(data).findall('channel/item/title')],
+                         ['Space.S01E01.GROUP', 'Kosmos.S01E01.GROUP'])
+        self.assertEqual([q['q'] for q in self.api.queries], ['Space', '宇宙', 'Kosmos'])
         self.adapter.route(self.query.replace('season=1', 'season=2'))
-        self.assertEqual(len(self.api.queries), 2)
+        self.assertEqual(len(self.api.queries), 4)
+        self.adapter.route(self.query + '&q=Space&limit=1')
+        self.assertEqual(len(self.api.queries), 5)
 
     def test_expansion_exact_missing_episode_and_live_approval(self):
         cycle(self.db, self.api)
@@ -326,7 +414,7 @@ class Offline(unittest.TestCase):
 
     def test_ambiguous_profile_write_recovers(self):
         self.api.config['fallback'].update(enabled=True, movies=[123])
-        self.api.rows[0].update(type='movie', seasons=[])
+        self.api.rows[0].update(type='movie', seasons=[], media=dict(tmdbId=123, serviceId=0, externalServiceId=7))
         cycle(self.db, self.api, True, 1)
         original = self.api.__call__
         def dispatch(_, *args, **kwargs):

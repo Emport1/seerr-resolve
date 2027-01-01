@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import tempfile
 import time
 from datetime import datetime, timezone
@@ -82,7 +83,62 @@ class Hold(Exception):
     pass
 
 
-def inspect(api, key, rows, meta, batch=0):
+def request_route(row):
+    media = row['media']
+    require(row['is4k'] is False and type(media['serviceId']) is int and media['serviceId'] >= 0)
+    require(row['serverId'] is None or (type(row['serverId']) is int and row['serverId'] == media['serviceId']))
+    if row['profileId'] is not None:
+        positive(row['profileId'])
+    require(row['rootFolder'] is None or isinstance(row['rootFolder'], str))
+    return (media['serviceId'], positive(media['externalServiceId']), row['serverId'],
+            row['profileId'], row['rootFolder'])
+
+
+def check_route(api, service, rows, item, swap):
+    config = api.config[service]
+    number = config['serviceId']
+    require(type(number) is int and number >= 0)
+    servers = api('seerr', 'settings/' + service)
+    server, = [entry for entry in servers if entry['id'] == number]
+    require(type(server['id']) is int and server['is4k'] is False and server['preventSearch'] is False
+            and not server.get('baseUrl') and type(server['useSsl']) is bool)
+    scheme = 'https' if server['useSsl'] else 'http'
+    require(config['url'] == f"{scheme}://{server['hostname']}:{positive(server['port'])}")
+    for row in rows:
+        saved, external, selected, profile, root = request_route(row)
+        require(saved == number and external == item['id'])
+        if selected is None:
+            require([s for s in servers if s['is4k'] is False and s['isDefault'] is True] == [server])
+        # Do not guess Seerr keyword-based anime defaults from Sonarr series type.
+        if profile is None:
+            profile = positive(server['activeProfileId'])
+            require(not server.get('activeAnimeProfileId') or server['activeAnimeProfileId'] == profile)
+        if root is None:
+            root = server['activeDirectory']
+            require(not server.get('activeAnimeDirectory') or server['activeAnimeDirectory'] == root)
+        if swap is not None:
+            require(service == 'radarr' and profile == swap['original'])
+            profile = swap['temporary']
+        require(positive(item['qualityProfileId']) == profile)
+        path = item['path']
+        require(root.startswith('/') and not root.startswith('//') and '\\' not in path
+                and not {'', '.', '..'}.intersection(path.split('/')[1:])
+                and path.rpartition('/')[0] == root.rstrip('/') and root.rstrip('/'))
+        if item.get('rootFolderPath') is not None:
+            require(item['rootFolderPath'].rstrip('/') == root.rstrip('/'))
+
+
+def aired(value, now):
+    if not isinstance(value, str) or not re.fullmatch(
+            r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?(?:Z|\+00:00)', value):
+        return False
+    try:
+        return datetime.fromisoformat(value).timestamp() <= now
+    except (ValueError, OverflowError, OSError):
+        return False
+
+
+def inspect(api, key, rows, meta, batch=0, swap=None, now=None):
     tv = key.startswith('tv:')
     service, resource, field = ('sonarr', 'series', 'tvdbId') if tv else ('radarr', 'movie', 'tmdbId')
     for row in rows:
@@ -97,6 +153,7 @@ def inspect(api, key, rows, meta, batch=0):
     require(len(matches) == 1)
     item = matches[0]
     ident = positive(item['id'])
+    check_route(api, service, rows, item, swap)
     for name in ('tmdbId', 'imdbId', 'tvdbId'):
         if item.get(name) and meta.get(name.lower()):
             require(item[name] == meta[name.lower()])
@@ -108,12 +165,14 @@ def inspect(api, key, rows, meta, batch=0):
         require(seasons)
         monitored = {season['seasonNumber'] for season in item['seasons'] if season['monitored'] is True}
         episodes = api(service, 'episode', params={'seriesId': ident})
+        now = time.time() if now is None else now
         wanted = []
         for episode in episodes:
             require(episode['seriesId'] == ident)
             if (episode['seasonNumber'] in seasons and episode['seasonNumber'] in monitored
                     and episode['monitored'] is True and episode['hasFile'] is False
-                    and not episode.get('episodeFileId') and not episode.get('episodeFile')):
+                    and not episode.get('episodeFileId') and not episode.get('episodeFile')
+                    and aired(episode.get('airDateUtc'), now)):
                 positive(episode['runtime'])
                 wanted.append(positive(episode['id']))
         if not wanted:
@@ -127,6 +186,8 @@ def inspect(api, key, rows, meta, batch=0):
     else:
         if item['hasFile'] is not False or item.get('movieFileId') or item.get('movieFile'):
             raise Hold('Movie already present')
+        if item.get('isAvailable') is not True:
+            raise Hold('Movie not yet available or availability unknown')
         command = {'name': 'MoviesSearch', 'movieIds': [ident]}
     queue_field = 'seriesId' if tv else 'movieId'
     total = None
@@ -163,7 +224,7 @@ def confirm(api, rows):
         fresh = api('seerr', f"request/{positive(row['id'])}")
         require(fresh['id'] == row['id'] and fresh['status'] == 2 and not fresh.get('is4k')
                 and fresh['type'] == row['type'] and fresh['media']['tmdbId'] == row['media']['tmdbId']
-                and scope([fresh]) == scope([row]))
+                and scope([fresh]) == scope([row]) and request_route(fresh) == request_route(row))
 
 
 def cycle(db, api, apply=False, now=None):
@@ -205,9 +266,10 @@ def cycle(db, api, apply=False, now=None):
         try:
             meta = metadata(db, api, key, now)
             batch = attempts if due <= now else max(0, attempts - 1)
-            service, item, command, numbers = inspect(api, key, rows, meta, batch)
+            service, item, command, numbers = inspect(api, key, rows, meta, batch, now=now)
             evidence = {'episodes': numbers, 'requests': [
-                {'id': row['id'], 'type': row['type'], 'media': {'tmdbId': meta['tmdbid']},
+                {**{field: row[field] for field in ('id', 'type', 'is4k', 'serverId', 'profileId', 'rootFolder')},
+                 'media': {field: row['media'][field] for field in ('tmdbId', 'serviceId', 'externalServiceId')},
                  'seasons': [{'seasonNumber': season, 'status': 2} for season in scope([row])]}
                 for row in rows]}
             db.execute('REPLACE INTO verified VALUES(?,?,?)', (key, now + 3600, json.dumps(evidence)))
@@ -217,6 +279,9 @@ def cycle(db, api, apply=False, now=None):
                 message = 'Read only: eligible for scoped search'
             else:
                 confirm(api, rows)
+                _, current, scoped, pairs = inspect(api, key, rows, meta, batch, now=now)
+                require(current['id'] == item['id'] and scoped == command and pairs == numbers)
+                confirm(api, rows)
                 due = now + delay(attempts)
                 attempts += 1
                 db.execute('REPLACE INTO jobs VALUES(?,?,?,?,?,?,?)',
@@ -224,6 +289,7 @@ def cycle(db, api, apply=False, now=None):
                 message = search(db, api, key, rows, meta, service, item, command, attempts)
             failures = 0
         except Hold as reason:
+            db.execute('DELETE FROM verified WHERE media=?', (key,))
             message = str(reason)
         except Exception:
             db.execute('DELETE FROM verified WHERE media=?', (key,))
