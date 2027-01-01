@@ -1,0 +1,46 @@
+#!/usr/bin/env python3
+import argparse
+import fcntl
+import json
+import os
+import sys
+from contextlib import closing
+from pathlib import Path
+
+from core import Client, database
+from feed import Adapter, serve
+from restore import recover
+from worker import cycle, publish
+
+
+def main():
+    parser = argparse.ArgumentParser(description='Approved-request search companion')
+    parser.add_argument('mode', choices=('check', 'apply', 'serve', 'restore'), nargs='?', default='check')
+    parser.add_argument('-c', '--config', type=Path, default=Path('config.json'))
+    args = parser.parse_args()
+    os.umask(0o077)
+    config = json.loads(args.config.read_text(encoding='utf-8'))
+    api = Client(config)
+    directory = args.config.resolve().parent / config['state']
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with closing(database(directory / 'state.sqlite3')) as db:
+        if args.mode == 'serve':
+            serve(Adapter(db, api))
+            return
+        with (directory / 'worker.lock').open('a') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if args.mode == 'restore':
+                recover(db, api)
+                return
+            status = cycle(db, api, apply=args.mode == 'apply')
+            publish(directory / 'status.json', status)
+            print(json.dumps(status, sort_keys=True))
+            if db.execute('SELECT 1 FROM restore').fetchone():
+                sys.exit('Pending profile recovery: run restore before continuing.')
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except Exception as error:
+        sys.exit(f'{type(error).__name__}: check configuration, worker lock, services and restore journal.')

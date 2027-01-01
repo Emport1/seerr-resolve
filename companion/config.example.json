@@ -1,0 +1,17 @@
+{
+  "state": "state",
+  "languages": ["fr", "es", "ja"],
+  "seerr": {"url": "http://127.0.0.1:5055", "key_env": "SEERR_KEY"},
+  "sonarr": {"url": "http://127.0.0.1:8989", "key_env": "SONARR_KEY"},
+  "radarr": {"url": "http://127.0.0.1:7878", "key_env": "RADARR_KEY"},
+  "prowlarr": {"url": "http://127.0.0.1:9696", "key_env": "PROWLARR_KEY"},
+  "adapter": {
+    "url": "http://127.0.0.1:8787",
+    "port": 8787,
+    "key_env": "COMPANION_KEY",
+    "feeds": {
+      "17": {"automatic": true, "filtered": true, "categories": [2000, 2040, 2045, 5000, 5040, 5045]}
+    }
+  },
+  "fallback": {"enabled": false, "movies": [], "original": 4, "temporary": 9, "timeout": 30}
+}

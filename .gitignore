@@ -1,0 +1,10 @@
+*.sqlite*
+*.db*
+.env*
+__pycache__/
+*.pyc
+node_modules/
+*.log
+config.json
+state/
+upstream/
