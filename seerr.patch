@@ -1,14 +1,15 @@
 diff --git a/server/entity/MediaRequest.ts b/server/entity/MediaRequest.ts
-index ec2d64a..8876f84 100644
+index ec2d64a..1294ef5 100644
 --- a/server/entity/MediaRequest.ts
 +++ b/server/entity/MediaRequest.ts
-@@ -9,6 +9,13 @@ import type { MediaRequestBody } from '@server/interfaces/api/requestInterfaces'
+@@ -9,6 +9,14 @@ import type { MediaRequestBody } from '@server/interfaces/api/requestInterfaces'
  import notificationManager, { Notification } from '@server/lib/notifications';
  import overrideRules from '@server/lib/overrideRules';
  import { Permission } from '@server/lib/permissions';
 +import type { Entry } from '@server/lib/resolveQueue';
 +import {
 +  cancellable,
++  canPromoteResolve,
 +  load,
 +  replaceEntry,
 +  reserved,
@@ -16,7 +17,7 @@ index ec2d64a..8876f84 100644
  import { getSettings } from '@server/lib/settings';
  import logger from '@server/logger';
  import { DbAwareColumn, resolveDbType } from '@server/utils/DbColumnHelper';
-@@ -43,6 +50,7 @@ export class BlocklistedMediaError extends Error {}
+@@ -43,6 +51,7 @@ export class BlocklistedMediaError extends Error {}
  
  type MediaRequestOptions = {
    isAutoRequest?: boolean;
@@ -24,7 +25,7 @@ index ec2d64a..8876f84 100644
  };
  
  @Entity()
-@@ -64,6 +72,14 @@ export class MediaRequest {
+@@ -64,6 +73,16 @@ export class MediaRequest {
  
      // No is4k in the key: one media row holds both statuses, so a 4k and a
      // non-4k request for the same title race to create it
@@ -32,18 +33,23 @@ index ec2d64a..8876f84 100644
 +    // reads need no global lock while waiting for TMDB or saving a request.
 +    if (
 +      options.deferred &&
-+      (process.env.RESOLVE_ENABLED !== 'true' ||
++      (!canPromoteResolve(user.id) ||
++        lockUserId !== user.id ||
++        options.deferred.entry.userId !== user.id ||
 +        body.mediaType !== MediaType.TV)
 +    )
 +      throw new Error('Deferred requests unavailable');
      return requestLock.dispatch(userKey(lockUserId), () =>
        mediaLock.dispatch(mediaKey(body.mediaType, body.mediaId), () =>
          MediaRequest.createRequest(body, user, options)
-@@ -435,6 +451,56 @@ export class MediaRequest {
+@@ -435,6 +454,59 @@ export class MediaRequest {
          (rs) => !existingSeasons.includes(rs)
        );
  
-+      if (process.env.RESOLVE_ENABLED === 'true') {
++      // Shared season conflicts must also block edits/creates by other owners.
++      if (process.env.RESOLVE_ENABLED === 'true' || options.deferred) {
++        if (options.deferred && !canPromoteResolve(requestUser.id))
++          throw new Error('Deferred requests unavailable');
 +        const rows = await load();
 +        if (
 +          rows.some(
@@ -96,7 +102,7 @@ index ec2d64a..8876f84 100644
        if (finalSeasons.length === 0) {
          throw new NoSeasonsAvailableError('No seasons available to request');
        } else if (
-@@ -445,6 +511,21 @@ export class MediaRequest {
+@@ -445,6 +517,21 @@ export class MediaRequest {
          throw new QuotaRestrictedError('Series Quota exceeded.');
        }
  
@@ -119,26 +125,31 @@ index ec2d64a..8876f84 100644
  
        const request = new MediaRequest({
 diff --git a/server/index.ts b/server/index.ts
-index cce36c9..7080c3a 100644
+index cce36c9..1f12e59 100644
 --- a/server/index.ts
 +++ b/server/index.ts
-@@ -22,6 +22,7 @@ import { getSettings } from '@server/lib/settings';
- import logger from '@server/logger';
- import clearCookies from '@server/middleware/clearcookies';
+@@ -24,6 +24,7 @@ import clearCookies from '@server/middleware/clearcookies';
  import routes from '@server/routes';
-+import { startResolve } from '@server/routes/resolve';
  import avatarproxy from '@server/routes/avatarproxy';
  import imageproxy from '@server/routes/imageproxy';
++import { startResolve } from '@server/routes/resolve';
  import { appDataPermissions } from '@server/utils/appDataVolume';
-@@ -152,6 +153,7 @@ app
+ import { getAppVersion } from '@server/utils/appVersion';
+ import createCustomProxyAgent, {
+@@ -152,6 +153,12 @@ app
      ]);
  
      const userRepository = getRepository(User);
-+    if (process.env.RESOLVE_ENABLED === 'true') startResolve();
++    if (
++      process.env.RESOLVE_ENABLED === 'true' &&
++      process.env.RESOLVE_PROMOTION_ENABLED === 'true' &&
++      process.env.RESOLVE_PILOT_USER_IDS?.trim()
++    )
++      startResolve();
      const totalUsers = await userRepository.count();
      if (totalUsers > 0) {
        startJobs();
-@@ -240,6 +242,7 @@ app
+@@ -240,6 +247,7 @@ app
        OpenApiValidator.middleware({
          apiSpec: API_SPEC_PATH,
          validateRequests: true,
@@ -160,13 +171,14 @@ index 7d24e1b..47cd1fd 100644
    jellyfinServerName?: string;
 diff --git a/server/lib/resolveQueue.test.ts b/server/lib/resolveQueue.test.ts
 new file mode 100644
-index 0000000..9c2132e
+index 0000000..79f5b49
 --- /dev/null
 +++ b/server/lib/resolveQueue.test.ts
-@@ -0,0 +1,118 @@
+@@ -0,0 +1,132 @@
 +import assert from 'node:assert/strict';
 +import { mkdtemp, rm } from 'node:fs/promises';
 +import { test } from 'node:test';
++import type { Entry } from './resolveQueue';
 +import {
 +  cancel,
 +  change,
@@ -183,6 +195,8 @@ index 0000000..9c2132e
 +  tvdbId: 43,
 +  tmdbId: 12,
 +  year: 2024,
++  qualityProfileId: 3,
++  path: '/tv/Show',
 +  monitored: true,
 +  seasons: [
 +    { seasonNumber: 1, monitored: true },
@@ -200,8 +214,19 @@ index 0000000..9c2132e
 +    assert.ok(!matches(show, { ...series, ...change }, [12]));
 +  for (const reverse of [[], [13], [12, 13]])
 +    assert.ok(!matches(show, series, reverse));
-+  assert.ok(!monitored(show, series));
-+  assert.ok(monitored({ ...show, seasons: [1] }, series));
++  const route = { profileId: 3, rootFolder: '/tv/' };
++  assert.ok(!monitored(show, series, route));
++  const one = { ...show, seasons: [1] };
++  assert.ok(monitored(one, series, route));
++  for (const bad of [
++    { qualityProfileId: 1 },
++    { path: '/tv-other/Show' },
++    { path: '/tv/../other/Show' },
++    { path: undefined },
++    { rootFolderPath: '/other' },
++  ]) {
++    assert.ok(!monitored(one, { ...series, ...bad }, route));
++  }
 +});
 +test('serialized reservations survive reload and reject overlap or exhausted quota', async () => {
 +  const dir = await mkdtemp('./synthetic-resolve-');
@@ -256,7 +281,7 @@ index 0000000..9c2132e
 +  );
 +});
 +test('backoff and owner-only cancellation before promotion', () => {
-+  const rows: import('./resolveQueue').Entry[] = [];
++  const rows: Entry[] = [];
 +  const x = reserve(
 +    rows,
 +    { userId: 1, mediaId: 12, is4k: false, seasons: [1], year: 2024 },
@@ -284,20 +309,42 @@ index 0000000..9c2132e
 +});
 diff --git a/server/lib/resolveQueue.ts b/server/lib/resolveQueue.ts
 new file mode 100644
-index 0000000..98bf3ec
+index 0000000..8183076
 --- /dev/null
 +++ b/server/lib/resolveQueue.ts
-@@ -0,0 +1,195 @@
+@@ -0,0 +1,247 @@
 +import AsyncLock from '@server/utils/asyncLock';
 +import { randomUUID } from 'node:crypto';
 +import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 +import path from 'node:path';
++
++export function isResolvePilot(userId: number) {
++  const ids = process.env.RESOLVE_PILOT_USER_IDS?.split(',').map((id) =>
++    id.trim()
++  );
++  return (
++    process.env.RESOLVE_ENABLED === 'true' &&
++    !!ids &&
++    ids.every(
++      (id) => /^[1-9]\d*$/.test(id) && Number.isSafeInteger(Number(id))
++    ) &&
++    ids.includes(String(userId))
++  );
++}
++export function canPromoteResolve(userId: number) {
++  return (
++    process.env.RESOLVE_PROMOTION_ENABLED === 'true' && isResolvePilot(userId)
++  );
++}
 +
 +type Identity = { id: number; year: number; tvdbId: number; seasons: number[] };
 +type Series = {
 +  year: number;
 +  tvdbId: number;
 +  tmdbId?: number;
++  qualityProfileId?: number;
++  path?: string;
++  rootFolderPath?: string;
 +  monitored: boolean;
 +  seasons: { seasonNumber: number; monitored: boolean }[];
 +};
@@ -314,8 +361,37 @@ index 0000000..98bf3ec
 +    show.seasons.every((n) => series.seasons?.some((s) => s.seasonNumber === n))
 +  );
 +}
-+export function monitored(show: Identity, series: Series) {
++type Destination = { profileId: number; rootFolder: string };
++function normalized(value?: string) {
++  if (!value || value.split(/[\\/]/).includes('..')) return;
++  const fs =
++    path.win32.isAbsolute(value) && !value.startsWith('/')
++      ? path.win32
++      : path.posix;
++  if (!fs.isAbsolute(value)) return;
++  return fs.normalize(value).replace(/[\\/]$/, '') || '/';
++}
++export function monitored(
++  show: Identity,
++  series: Series,
++  expected: Destination
++) {
++  const root = normalized(expected.rootFolder);
++  const folder = normalized(series.path);
++  if (
++    !root ||
++    !folder ||
++    folder === root ||
++    !Number.isSafeInteger(expected.profileId) ||
++    expected.profileId <= 0
++  )
++    return false;
++  const fs = root.startsWith('/') ? path.posix : path.win32;
 +  return (
++    series.qualityProfileId === expected.profileId &&
++    normalized(fs.dirname(folder)) === root &&
++    (series.rootFolderPath == null ||
++      normalized(series.rootFolderPath) === root) &&
 +    matches(show, series, [show.id]) &&
 +    series.monitored &&
 +    show.seasons.every((n) =>
@@ -343,6 +419,7 @@ index 0000000..98bf3ec
 +  next: number;
 +  created: number;
 +  requestId?: number;
++  destination?: Destination & { serverId: number };
 +  promotingAt?: number;
 +  state: string;
 +  tvdbId?: number;
@@ -525,16 +602,292 @@ index d97a69c..e4dbe81 100644
  router.use('/watchlist', isAuthenticated(), watchlistRoutes);
  router.use('/blocklist', isAuthenticated(), blocklistRoutes);
  router.use(
+diff --git a/server/routes/request.reservations.test.ts b/server/routes/request.reservations.test.ts
+new file mode 100644
+index 0000000..41899a2
+--- /dev/null
++++ b/server/routes/request.reservations.test.ts
+@@ -0,0 +1,191 @@
++import TheMovieDb from '@server/api/themoviedb';
++import {
++  MediaRequestStatus,
++  MediaStatus,
++  MediaType,
++} from '@server/constants/media';
++import { getRepository } from '@server/datasource';
++import Media from '@server/entity/Media';
++import { MediaRequest } from '@server/entity/MediaRequest';
++import SeasonRequest from '@server/entity/SeasonRequest';
++import { User } from '@server/entity/User';
++import { Permission } from '@server/lib/permissions';
++import { load } from '@server/lib/resolveQueue';
++import { getSettings } from '@server/lib/settings';
++import { setupTestDb } from '@server/test/db';
++import express from 'express';
++import session from 'express-session';
++import assert from 'node:assert/strict';
++import { mkdtemp, rm } from 'node:fs/promises';
++import { tmpdir } from 'node:os';
++import { join } from 'node:path';
++import { afterEach, beforeEach, mock, test } from 'node:test';
++import request from 'supertest';
++import requestRoutes from './request';
++import resolveRoutes from './resolve';
++
++setupTestDb();
++mock.method(MediaRequest, 'sendNotification', async () => undefined);
++Object.defineProperty(TheMovieDb.prototype, 'getTvShow', {
++  get() {
++    return async ({ tvId }: { tvId: number }) => ({
++      id: tvId,
++      name: 'Series',
++      genres: [],
++      keywords: { results: [] },
++      first_air_date: '2024-01-01',
++      external_ids: { tvdb_id: 0 },
++      seasons: [{ season_number: 2, episode_count: 1 }],
++    });
++  },
++  set() {},
++  configurable: true,
++});
++let owner: User;
++let admin: User;
++const app = express();
++app.use(
++  express.json(),
++  session({ secret: 'test', resave: false, saveUninitialized: false }),
++  (req, res, next) => {
++    req.user = req.path.startsWith('/resolve') ? owner : admin;
++    req.session.userId = req.user.id;
++    next();
++  }
++);
++app.use('/resolve', resolveRoutes);
++app.use('/request', requestRoutes);
++
++let dir: string;
++const prior = {
++  RESOLVE_PILOT_USER_IDS: process.env.RESOLVE_PILOT_USER_IDS,
++  CONFIG_DIRECTORY: process.env.CONFIG_DIRECTORY,
++  RESOLVE_ENABLED: process.env.RESOLVE_ENABLED,
++};
++afterEach(async () => {
++  for (const [key, value] of Object.entries(prior)) {
++    if (value === undefined) delete process.env[key];
++    else process.env[key] = value;
++  }
++  await rm(dir, { recursive: true, force: true });
++});
++beforeEach(async () => {
++  dir = await mkdtemp(join(tmpdir(), 'request-reservations-'));
++  process.env.CONFIG_DIRECTORY = dir;
++  process.env.RESOLVE_ENABLED = 'true';
++  getSettings().sonarr = [
++    {
++      isDefault: true,
++      is4k: false,
++      id: 0,
++      activeProfileId: 3,
++      activeDirectory: '/tv',
++      hostname: 'localhost',
++      port: 8989,
++      apiKey: 'test',
++    } as ReturnType<typeof getSettings>['sonarr'][number],
++  ];
++  admin = await getRepository(User).findOneByOrFail({
++    email: 'admin@seerr.dev',
++  });
++  owner = await getRepository(User).save(
++    new User({
++      email: 'owner@example.org',
++      avatar: '',
++      permissions: Permission.REQUEST,
++      tvQuotaLimit: 2,
++    })
++  );
++  process.env.RESOLVE_PILOT_USER_IDS = String(owner.id);
++});
++async function seed(requestedBy = owner, tmdbId = 12, ignoreQuota = false) {
++  const media = await getRepository(Media).save(
++    new Media({
++      mediaType: MediaType.TV,
++      tmdbId,
++      status: MediaStatus.PENDING,
++      status4k: MediaStatus.UNKNOWN,
++    })
++  );
++  return getRepository(MediaRequest).save(
++    new MediaRequest({
++      media,
++      requestedBy,
++      type: MediaType.TV,
++      status: MediaRequestStatus.PENDING,
++      is4k: false,
++      ignoreQuota,
++      seasons: [
++        new SeasonRequest({
++          seasonNumber: 1,
++          status: MediaRequestStatus.PENDING,
++        }),
++      ],
++    })
++  );
++}
++const queue = (id: number) =>
++  request(app)
++    .post(`/resolve/tv/${id}`)
++    .send({ seasons: [2], is4k: false });
++const edit = (id: number, seasons: number[], userId?: number) =>
++  request(app).put(`/request/${id}`).send({ seasons, userId });
++const saved = (id: number) =>
++  getRepository(MediaRequest).findOneByOrFail({ id });
++
++test('even quota-exempt edits cannot take another user’s queued season', async () => {
++  const { id } = await seed(admin, 12, true);
++  await queue(12).expect(200, { queued: true });
++  await edit(id, [1, 2, 3]).expect(409);
++  assert.deepEqual(
++    (await saved(id)).seasons.map((s) => s.seasonNumber),
++    [1]
++  );
++  assert.equal((await load()).length, 1);
++});
++
++test('only net growth uses quota not already reserved on other titles', async () => {
++  const { id } = await seed();
++  await queue(22).expect(200);
++  await edit(id, [3]).expect(200);
++  await edit(id, [3, 4]).expect(403);
++  assert.deepEqual(
++    (await saved(id)).seasons.map((s) => s.seasonNumber),
++    [3]
++  );
++});
++test('reassignments compete for the destination owner’s unreserved quota', async () => {
++  const first = await seed(admin, 12);
++  const second = await seed(admin, 13);
++  await queue(22).expect(200);
++  const responses = await Promise.all(
++    [first, second].map(({ id }) => edit(id, [1], owner.id))
++  );
++  assert.deepEqual(responses.map((r) => r.status).sort(), [200, 403]);
++  const requests = await Promise.all([saved(first.id), saved(second.id)]);
++  assert.equal(requests.filter((r) => r.requestedBy.id === owner.id).length, 1);
++});
++test('simultaneous enqueue and edit cannot both claim a season', async () => {
++  const { id } = await seed(admin);
++  const [queued, edited] = await Promise.all([queue(12), edit(id, [1, 2])]);
++  assert.deepEqual([queued.status, edited.status].sort(), [200, 409]);
++  assert.equal((await load()).length + (await saved(id)).seasons.length, 2);
++});
++test('enqueue and edit on different titles cannot spend the same quota slot', async () => {
++  const { id } = await seed();
++  const [queued, edited] = await Promise.all([queue(22), edit(id, [1, 2])]);
++  assert.deepEqual(
++    [queued.status, edited.status],
++    queued.status === 200 ? [200, 403] : [409, 200]
++  );
++  assert.equal((await load()).length + (await saved(id)).seasons.length, 2);
++});
++
++test('string seasons cannot bypass numeric reservation comparisons', async () => {
++  const { id } = await seed(admin);
++  await queue(12).expect(200);
++  await request(app)
++    .put(`/request/${id}`)
++    .send({ seasons: [1, '2'] })
++    .expect(400);
++});
+diff --git a/server/routes/request.ts b/server/routes/request.ts
+index 2bfdb4b..ccc34fc 100644
+--- a/server/routes/request.ts
++++ b/server/routes/request.ts
+@@ -22,6 +22,7 @@ import type {
+   RequestResultsResponse,
+ } from '@server/interfaces/api/requestInterfaces';
+ import { Permission } from '@server/lib/permissions';
++import { load, reserved } from '@server/lib/resolveQueue';
+ import { getSettings } from '@server/lib/settings';
+ import logger from '@server/logger';
+ import { isAuthenticated } from '@server/middleware/auth';
+@@ -566,9 +567,9 @@ requestRoutes.put<{ requestId: string }>(
+             }
+             request.requestedBy = requestUser as User;
+ 
+-            const requestedSeasons = req.body.seasons as number[] | undefined;
++            const seasons = req.body.seasons as number[] | undefined;
+ 
+-            if (!requestedSeasons || requestedSeasons.length === 0) {
++            if (!seasons || seasons.length === 0) {
+               return next({
+                 status: 400,
+                 message:
+@@ -576,6 +577,14 @@ requestRoutes.put<{ requestId: string }>(
+               });
+             }
+ 
++            if (
++              !Array.isArray(seasons) ||
++              seasons.some((n) => !Number.isSafeInteger(n) || n < 0)
++            ) {
++              return next({ status: 400, message: 'Invalid seasons.' });
++            }
++            const requestedSeasons = [...new Set(seasons)];
++
+             // Same key as create, so an edit cannot claim a season that a new
+             // request is taking at the same moment
+             return mediaLock.dispatch(
+@@ -647,6 +656,27 @@ requestRoutes.put<{ requestId: string }>(
+                   });
+                 }
+ 
++                // Read under both destination-user and media locks, just like
++                // enqueue. Even quota-exempt requests cannot take queued seasons.
++                const rows =
++                  process.env.RESOLVE_ENABLED === 'true' ? await load() : [];
++                if (
++                  rows.some(
++                    (row) =>
++                      !row.requestId &&
++                      row.mediaId === request.media.tmdbId &&
++                      row.is4k === request.is4k &&
++                      row.seasons.some(
++                        (n) => keptSeasons.includes(n) || newSeasons.includes(n)
++                      )
++                  )
++                ) {
++                  return next({
++                    status: 409,
++                    message: 'Season already queued.',
++                  });
++                }
++
+                 if (!request.ignoreQuota) {
+                   const quotas = await requestUser.getQuota();
+ 
+@@ -671,7 +701,9 @@ requestRoutes.put<{ requestId: string }>(
+ 
+                   if (
+                     quotas.tv.limit &&
+-                    requiredSeasons > (quotas.tv.remaining ?? 0)
++                    requiredSeasons > 0 &&
++                    requiredSeasons + reserved(rows, requestUser.id) >
++                      (quotas.tv.remaining ?? 0)
+                   ) {
+                     return next({
+                       status: 403,
 diff --git a/server/routes/resolve.test.ts b/server/routes/resolve.test.ts
 new file mode 100644
-index 0000000..c158a36
+index 0000000..e8a0484
 --- /dev/null
 +++ b/server/routes/resolve.test.ts
-@@ -0,0 +1,186 @@
+@@ -0,0 +1,298 @@
 +import SonarrAPI from '@server/api/servarr/sonarr';
 +import TheMovieDb from '@server/api/themoviedb';
-+import { MediaType } from '@server/constants/media';
++import { MediaRequestStatus, MediaType } from '@server/constants/media';
 +import { getRepository } from '@server/datasource';
++import Media from '@server/entity/Media';
 +import {
 +  MediaRequest,
 +  QuotaRestrictedError,
@@ -603,12 +956,15 @@ index 0000000..c158a36
 +beforeEach(async () => {
 +  process.env.CONFIG_DIRECTORY = await mkdtemp('./synthetic-resolve-');
 +  process.env.RESOLVE_ENABLED = 'true';
++  process.env.RESOLVE_PROMOTION_ENABLED = 'true';
 +  mapped = false;
 +  getSettings().sonarr = [
 +    {
 +      isDefault: true,
 +      is4k: false,
 +      id: 0,
++      activeProfileId: 3,
++      activeDirectory: '/tv',
 +      hostname: 'localhost',
 +      port: 8989,
 +      apiKey: 'test',
@@ -621,6 +977,7 @@ index 0000000..c158a36
 +      permissions: Permission.REQUEST,
 +    })
 +  );
++  process.env.RESOLVE_PILOT_USER_IDS = String(user.id);
 +});
 +afterEach(async () => {
 +  await rm(process.env.CONFIG_DIRECTORY!, { recursive: true });
@@ -717,14 +1074,122 @@ index 0000000..c158a36
 +  assert.ok((await load())[0].requestId);
 +  assert.equal(reserved(await load(), user.id), 0);
 +});
++test('scope uses only session identity and promotion needs separate opt-in', async () => {
++  await request(app).get('/scope').expect(200, { enabled: true });
++  await post(selection).expect(200);
++  mapped = true;
++  delete process.env.RESOLVE_PROMOTION_ENABLED;
++  await runResolvePass();
++  assert.equal(await getRepository(MediaRequest).count(), 0);
++  process.env.RESOLVE_PROMOTION_ENABLED = 'true';
++  for (const scope of [
++    '',
++    '*',
++    `${user.id}0`,
++    `0${user.id}`,
++    `${user.id},bad`,
++  ]) {
++    process.env.RESOLVE_PILOT_USER_IDS = scope;
++    await request(app)
++      .get(`/scope?viewer=${user.id}`)
++      .expect(200, { enabled: false });
++    await request(app).get('/tv/12').expect(403);
++    await post(selection).expect(403);
++    await runResolvePass();
++    assert.equal(await getRepository(MediaRequest).count(), 0);
++  }
++});
++test('advanced probe verifies only selected Sonarr; no silent fallback or enqueue', async (t) => {
++  mapped = true;
++  const probe = { ...selection, allowDefer: false, serverId: 5 };
++  await post(probe).expect(403);
++  user.permissions |= Permission.REQUEST_ADVANCED;
++  await post(probe).expect(409);
++  const other = {
++    ...getSettings().sonarr[0],
++    isDefault: false,
++    id: 5,
++    is4k: true,
++  };
++  getSettings().sonarr.push(other);
++  await post(probe).expect(409);
++  other.is4k = false;
++  const build = t.mock.method(SonarrAPI, 'buildUrl');
++  await post(probe).expect(200, { queued: false });
++  assert.equal(build.mock.calls[0].arguments[0].id, 5);
++  await post({ ...probe, allowDefer: true }).expect(400);
++  mapped = false;
++  await post(probe).expect(200, { queued: false, needsConsent: true });
++  assert.deepEqual(await load(), []);
++});
++test('monitoring requires the promoted destination even if defaults change', async (t) => {
++  await post(selection).expect(200);
++  mapped = true;
++  await runResolvePass();
++  const [entry] = await load();
++  assert.equal(entry.state, 'Awaiting approval');
++  assert.deepEqual(entry.destination, {
++    serverId: 0,
++    profileId: 3,
++    rootFolder: '/tv',
++  });
++  await getRepository(MediaRequest).update(entry.requestId!, {
++    status: MediaRequestStatus.APPROVED,
++  });
++  await getRepository(Media).update(
++    { tmdbId: 12 },
++    { serviceId: 0, externalServiceId: 77 }
++  );
++  getSettings().sonarr[0].activeProfileId = 8;
++  const library = {
++    ...series,
++    id: 77,
++    monitored: true,
++    seasons: [{ seasonNumber: 2, monitored: true }],
++    qualityProfileId: 8,
++    path: '/tv/Series',
++  };
++  t.mock.method(SonarrAPI.prototype, 'getLibrarySeriesByTvdbId', async () => [
++    library,
++  ]);
++  const check = async () => {
++    await change(async (rows) => {
++      rows[0].next = 0;
++    });
++    await runResolvePass();
++    return (await load())[0].state;
++  };
++  assert.equal(await check(), 'Checking monitored seasons');
++  library.qualityProfileId = 3;
++  library.path = '/wrong/Series';
++  assert.equal(await check(), 'Checking monitored seasons');
++  library.path = '/tv/Series';
++  assert.equal(await check(), 'Monitored in Sonarr');
++});
++test('direct promotion cannot bypass the independent promotion switch', async () => {
++  await post(selection).expect(200, { queued: true });
++  const [entry] = await load();
++  mapped = true;
++  process.env.RESOLVE_PROMOTION_ENABLED = 'false';
++  await assert.rejects(
++    MediaRequest.request(
++      { mediaType: MediaType.TV, mediaId: 12, ...selection, tvdbId: 43 },
++      user,
++      { deferred: { entry, year: 2024 } }
++    ),
++    /Deferred requests unavailable/
++  );
++  assert.equal(await getRepository(MediaRequest).count(), 0);
++});
 diff --git a/server/routes/resolve.ts b/server/routes/resolve.ts
 new file mode 100644
-index 0000000..e4bca59
+index 0000000..aaba997
 --- /dev/null
 +++ b/server/routes/resolve.ts
-@@ -0,0 +1,350 @@
+@@ -0,0 +1,406 @@
 +import SonarrAPI from '@server/api/servarr/sonarr';
 +import TheMovieDb from '@server/api/themoviedb';
++import { ANIME_KEYWORD_ID } from '@server/api/themoviedb/constants';
 +import {
 +  MediaStatus,
 +  MediaType,
@@ -737,9 +1202,11 @@ index 0000000..e4bca59
 +import { Permission } from '@server/lib/permissions';
 +import type { Entry, Selection } from '@server/lib/resolveQueue';
 +import {
++  canPromoteResolve,
 +  cancel,
 +  cancellable,
 +  change,
++  isResolvePilot,
 +  load,
 +  monitored,
 +  replaceEntry,
@@ -776,12 +1243,15 @@ index 0000000..e4bca59
 +    { type: 'or' }
 +  );
 +}
-+function sonarr(is4k: boolean, serverId?: number) {
++function serverFor(is4k: boolean, serverId?: number) {
 +  const server = getSettings().sonarr.find(
 +    (s) =>
 +      s.is4k === is4k && (serverId == null ? s.isDefault : s.id === serverId)
 +  );
 +  if (!server) throw Error('Missing server');
++  return server;
++}
++function sonarr(server: ReturnType<typeof serverFor>) {
 +  return new SonarrAPI({
 +    apiKey: server.apiKey,
 +    url: SonarrAPI.buildUrl(server, '/api/v3'),
@@ -840,7 +1310,13 @@ index 0000000..e4bca59
 +          await tmdb.getByExternalId({ type: 'tvdb', externalId })
 +        ).tv_results.map((x) => x.id)
 +    );
-+  return { identity, verify };
++  return {
++    identity,
++    verify,
++    anime: tv.keywords.results.some(
++      (keyword) => keyword.id === ANIME_KEYWORD_ID
++    ),
++  };
 +}
 +router.use((req, res, next) => {
 +  res.set('Cache-Control', 'private, no-store');
@@ -850,6 +1326,13 @@ index 0000000..e4bca59
 +    req.header('X-API-Key')
 +  )
 +    return res.sendStatus(403);
++  next();
++});
++router.get('/scope', (req, res) =>
++  res.json({ enabled: isResolvePilot(req.user!.id) })
++);
++router.use((req, res, next) => {
++  if (!isResolvePilot(req.user!.id)) return res.sendStatus(403);
 +  next();
 +});
 +router.get('/:type/:id', async (req, res, next) => {
@@ -912,22 +1395,33 @@ index 0000000..e4bca59
 +router.post('/tv/:id', async (req, res, next) => {
 +  const user = req.user!;
 +  const mediaId = Number(req.params.id);
-+  const { is4k, seasons, allowDefer = true } = req.body ?? {};
++  const { is4k, seasons, allowDefer = true, serverId } = req.body ?? {};
 +  if (
 +    !Number.isSafeInteger(mediaId) ||
 +    mediaId <= 0 ||
 +    typeof is4k !== 'boolean' ||
 +    typeof allowDefer !== 'boolean' ||
++    (serverId !== undefined &&
++      (allowDefer || !Number.isSafeInteger(serverId) || serverId < 0)) ||
 +    !Array.isArray(seasons) ||
 +    !seasons.length ||
 +    !seasons.every((n) => Number.isSafeInteger(n) && n >= 0) ||
 +    Object.keys(req.body).some(
-+      (k) => !['seasons', 'is4k', 'allowDefer'].includes(k)
++      (k) => !['seasons', 'is4k', 'allowDefer', 'serverId'].includes(k)
 +    )
 +  )
 +    return res.sendStatus(400);
 +  if (!allowed(user, MediaType.TV, is4k)) return res.sendStatus(403);
 +  try {
++    if (
++      serverId !== undefined &&
++      !user.hasPermission(
++        [Permission.REQUEST_ADVANCED, Permission.MANAGE_REQUESTS],
++        { type: 'or' }
++      )
++    )
++      return res.sendStatus(403);
++    const api = sonarr(serverFor(is4k, serverId));
 +    const { identity, verify } = await metadata(mediaId, seasons);
 +    const input = {
 +      mediaId,
@@ -937,8 +1431,7 @@ index 0000000..e4bca59
 +      year: identity.year,
 +    };
 +    // A valid mapping uses the unmodified request form and its advanced options.
-+    const ready =
-+      identity.tvdbId && (await verify(sonarr(is4k)).catch(() => false));
++    const ready = identity.tvdbId && (await verify(api).catch(() => false));
 +    const result = await requestLock.dispatch(userKey(user.id), () =>
 +      mediaLock.dispatch(mediaKey(MediaType.TV, mediaId), async () => {
 +        const media = await lookup(mediaId);
@@ -988,9 +1481,16 @@ index 0000000..e4bca59
 +      ? media?.externalServiceId4k
 +      : media?.externalServiceId;
 +    if (serviceId && tvdbId && (!row.tvdbId || row.tvdbId === tvdbId)) {
++      const destination = row.destination;
++      const source = row.is4k ? media?.serviceId4k : media?.serviceId;
++      if (
++        !destination ||
++        source !== destination.serverId ||
++        (request.serverId != null && request.serverId !== source)
++      )
++        return 'Check Sonarr destination';
 +      const series = await sonarr(
-+        row.is4k,
-+        request.serverId
++        serverFor(row.is4k, source)
 +      ).getLibrarySeriesByTvdbId(tvdbId);
 +      if (
 +        series.some(
@@ -998,7 +1498,11 @@ index 0000000..e4bca59
 +            s.id === serviceId &&
 +            monitored(
 +              { id: row.mediaId, tvdbId, year: row.year, seasons: row.seasons },
-+              s
++              s,
++              {
++                profileId: request.profileId ?? destination.profileId,
++                rootFolder: request.rootFolder ?? destination.rootFolder,
++              }
 +            )
 +        )
 +      )
@@ -1010,9 +1514,10 @@ index 0000000..e4bca59
 +  if (row.promotingAt !== undefined)
 +    return 'Interrupted promotion — check Seerr';
 +  if (available(media, row)) return 'Already requested or available';
-+  const { identity, verify } = await metadata(row.mediaId, row.seasons);
++  const { identity, verify, anime } = await metadata(row.mediaId, row.seasons);
++  const server = serverFor(row.is4k);
 +  if (
-+    !(await verify(sonarr(row.is4k))) ||
++    !(await verify(sonarr(server))) ||
 +    (row.year && row.year !== identity.year) ||
 +    (media?.tvdbId && media.tvdbId !== identity.tvdbId)
 +  )
@@ -1022,6 +1527,7 @@ index 0000000..e4bca59
 +    return 'Request permission required';
 +  row.tvdbId = identity.tvdbId;
 +  row.year = identity.year;
++  if (!canPromoteResolve(row.userId)) throw Error('Promotion disabled');
 +  const saved = await MediaRequest.request(
 +    {
 +      mediaType: MediaType.TV,
@@ -1033,6 +1539,15 @@ index 0000000..e4bca59
 +    user,
 +    { deferred: { entry: snapshot, year: identity.year } }
 +  );
++  row.destination = {
++    serverId: server.id,
++    profileId:
++      saved.profileId ??
++      ((anime && server.activeAnimeProfileId) || server.activeProfileId),
++    rootFolder:
++      saved.rootFolder ??
++      ((anime && server.activeAnimeDirectory) || server.activeDirectory),
++  };
 +  row.requestId = saved.id;
 +  row.attempts = 0;
 +  return saved.status === Status.PENDING
@@ -1040,8 +1555,13 @@ index 0000000..e4bca59
 +    : 'Checking monitored seasons';
 +}
 +export async function runResolvePass() {
++  if (
++    process.env.RESOLVE_ENABLED !== 'true' ||
++    process.env.RESOLVE_PROMOTION_ENABLED !== 'true'
++  )
++    return;
 +  for (const item of await load()) {
-+    if (item.next > Date.now()) continue;
++    if (!canPromoteResolve(item.userId) || item.next > Date.now()) continue;
 +    const row = { ...item };
 +    try {
 +      row.state = await advance(row, item);
@@ -1101,21 +1621,30 @@ index f541e6a..40ef7a5 100644
 +export default MovieDetails;
 \ No newline at end of file
 diff --git a/src/components/RequestModal/TvRequestModal.tsx b/src/components/RequestModal/TvRequestModal.tsx
-index 983a6cd..2471fdf 100644
+index 983a6cd..6f125b6 100644
 --- a/src/components/RequestModal/TvRequestModal.tsx
 +++ b/src/components/RequestModal/TvRequestModal.tsx
-@@ -73,6 +73,7 @@ const TvRequestModal = ({
- }: RequestModalProps) => {
-   const settings = useSettings();
-   const { addToast } = useToasts();
-+  const resolve = settings.currentSettings.resolveEnabled && !editRequest;
-   const editingSeasons: number[] = (editRequest?.seasons ?? []).map(
-     (season) => season.seasonNumber
+@@ -5,6 +5,7 @@ import type { RequestOverrides } from '@app/components/RequestModal/AdvancedRequ
+ import AdvancedRequester from '@app/components/RequestModal/AdvancedRequester';
+ import QuotaDisplay from '@app/components/RequestModal/QuotaDisplay';
+ import SearchByNameModal from '@app/components/RequestModal/SearchByNameModal';
++import { useResolvePilot } from '@app/components/ResolveStatus';
+ import useSettings from '@app/hooks/useSettings';
+ import useToasts from '@app/hooks/useToasts';
+ import { useUser } from '@app/hooks/useUser';
+@@ -84,6 +85,7 @@ const TvRequestModal = ({
    );
-@@ -194,6 +195,51 @@ const TvRequestModal = ({
+   const intl = useIntl();
+   const { user, hasPermission } = useUser();
++  const resolve = useResolvePilot(user?.id) && !editRequest;
+   const [searchModal, setSearchModal] = useState<{
+     show: boolean;
+   }>({
+@@ -194,15 +196,64 @@ const TvRequestModal = ({
      }
  
      try {
++      let overrides = requestOverrides;
 +      if (resolve && user && data) {
 +        const url = `/api/v1/resolve/tv/${data.id}`;
 +        if (
@@ -1134,7 +1663,9 @@ index 983a6cd..2471fdf 100644
 +          type Decision = { queued: boolean; needsConsent?: boolean };
 +          let result = await axios.post<Decision>(url, {
 +            ...selection,
-+            ...(requestOverrides ? { allowDefer: false } : {}),
++            ...(requestOverrides
++              ? { allowDefer: false, serverId: requestOverrides.server }
++              : {}),
 +          });
 +          if (result.data.needsConsent) {
 +            if (
@@ -1143,6 +1674,7 @@ index 983a6cd..2471fdf 100644
 +              )
 +            )
 +              return;
++            overrides = null;
 +            result = await axios.post<Decision>(url, selection);
 +          }
 +          if (
@@ -1162,9 +1694,34 @@ index 983a6cd..2471fdf 100644
 +        }
 +      }
        let overrideParams = {};
-       if (requestOverrides) {
+-      if (requestOverrides) {
++      if (overrides) {
          overrideParams = {
-@@ -396,7 +442,11 @@ const TvRequestModal = ({
+-          serverId: requestOverrides.server,
+-          profileId: requestOverrides.profile,
+-          rootFolder: requestOverrides.folder,
+-          languageProfileId: requestOverrides.language,
+-          userId: requestOverrides?.user?.id,
+-          tags: requestOverrides.tags,
++          serverId: overrides.server,
++          profileId: overrides.profile,
++          rootFolder: overrides.folder,
++          languageProfileId: overrides.language,
++          userId: overrides.user?.id,
++          tags: overrides.tags,
+         };
+       }
+       const response = await axios.post<MediaRequest | { message: string }>(
+@@ -212,7 +263,7 @@ const TvRequestModal = ({
+           tvdbId: tvdbId ?? data?.externalIds.tvdbId,
+           mediaType: 'tv',
+           is4k,
+-          ignoreQuota: requestOverrides?.ignoreQuota,
++          ignoreQuota: overrides?.ignoreQuota,
+           seasons: settings.currentSettings.partialRequestsEnabled
+             ? selectedSeasons.sort((a, b) => a - b)
+             : getAllSeasons().filter(
+@@ -396,7 +447,11 @@ const TvRequestModal = ({
  
    const isOwner = editRequest && editRequest.requestedBy.id === user?.id;
  
@@ -1177,7 +1734,7 @@ index 983a6cd..2471fdf 100644
      <SearchByNameModal
        tvdbId={tvdbId}
        setTvdbId={setTvdbId}
-@@ -484,6 +534,13 @@ const TvRequestModal = ({
+@@ -484,6 +539,13 @@ const TvRequestModal = ({
        }
        backdrop={`https://image.tmdb.org/t/p/w1920_and_h800_multi_faces/${data?.backdropPath}`}
      >
@@ -1191,7 +1748,7 @@ index 983a6cd..2471fdf 100644
        {editRequest
          ? isOwner
            ? intl.formatMessage(messages.pendingapproval)
-@@ -734,34 +791,35 @@ const TvRequestModal = ({
+@@ -734,34 +796,35 @@ const TvRequestModal = ({
            </div>
          </div>
        </div>
@@ -1257,10 +1814,10 @@ index 983a6cd..2471fdf 100644
  };
 diff --git a/src/components/ResolveStatus.tsx b/src/components/ResolveStatus.tsx
 new file mode 100644
-index 0000000..ccf064d
+index 0000000..907896d
 --- /dev/null
 +++ b/src/components/ResolveStatus.tsx
-@@ -0,0 +1,60 @@
+@@ -0,0 +1,68 @@
 +import useSettings from '@app/hooks/useSettings';
 +import { useUser } from '@app/hooks/useUser';
 +import axios from 'axios';
@@ -1277,6 +1834,14 @@ index 0000000..ccf064d
 +    cancellable: boolean;
 +  }[];
 +};
++export function useResolvePilot(userId?: number) {
++  const enabled = useSettings().currentSettings.resolveEnabled;
++  const { data, error } = useSWR<{ enabled: boolean }>(
++    enabled && userId ? `/api/v1/resolve/scope?viewer=${userId}` : null,
++    { shouldRetryOnError: false }
++  );
++  return !!enabled && !!userId && !error && data?.enabled === true;
++}
 +export default function ResolveStatus({
 +  type,
 +  id,
@@ -1285,7 +1850,7 @@ index 0000000..ccf064d
 +  id: number;
 +}) {
 +  const { user } = useUser();
-+  const enabled = useSettings().currentSettings.resolveEnabled;
++  const enabled = useResolvePilot(user?.id);
 +  const url = `/api/v1/resolve/${type}/${id}`;
 +  const { data, mutate } = useSWR<Result>(
 +    enabled && user ? `${url}?viewer=${user.id}` : null,
